@@ -111,10 +111,11 @@ impl GatewayRegistry {
       let mut entries = locate_primary(image)?;
       match walk_flat(image, DOMAIN_SEED) {
          Ok(domain) => {
-            let table = domain.first().and_then(|first| {
-               walk_domains_from_slice(image, first.slots[0], Descriptor::WithoutId)
-            });
-            merge_entries(&mut entries, table.unwrap_or(domain));
+            let table = session_table(image, &domain);
+            merge_entries(&mut entries, domain);
+            if let Some(table) = table {
+               merge_entries(&mut entries, table);
+            }
          },
          Err(Error::NotFound { .. }) => {},
          Err(err) => return Err(err),
@@ -442,9 +443,29 @@ fn walk_split(image: &Image<'_>) -> Vec<Vec<GatewayEntry>> {
       .collect()
 }
 
-/// Checks whether `slice_start` is referenced by a `libdiscord` domain
-/// descriptor laid out as `layout` and, if so, walks the entire contiguous
-/// domain table.
+/// The [`Descriptor::WithoutId`] table holding the [`DOMAIN_SEED`] record
+/// that `domain` (its flat walk) found. The flat walk can run into the slice
+/// before the session one, so each record up to the seed is tried as the
+/// slice start, and a table counts only if it holds the seed's own slot.
+fn session_table(image: &Image<'_>, domain: &[GatewayEntry]) -> Option<Vec<GatewayEntry>> {
+   let seed = domain.iter().find(|entry| entry.name == DOMAIN_SEED)?;
+   let seed_slot = *seed.slots.first()?;
+   domain
+      .iter()
+      .filter_map(|entry| entry.slots.first().copied())
+      .filter(|&slot| slot <= seed_slot)
+      .filter_map(|slot| walk_domains_from_slice(image, slot, Descriptor::WithoutId))
+      .find(|table| {
+         table
+            .iter()
+            .any(|entry| entry.name == DOMAIN_SEED && entry.slots.contains(&seed_slot))
+      })
+}
+
+/// Walks every whole `libdiscord` domain table, laid out as `layout`, with a
+/// descriptor pointing at `slice_start`. A table counts once it has two
+/// domains, so a lone descriptor that happens to point there is skipped.
+/// Desktop builds can hold duplicate copies of a table, which merge.
 fn walk_domains_from_slice(
    image: &Image<'_>,
    slice_start: usize,
@@ -454,28 +475,38 @@ fn walk_domains_from_slice(
    let domain_stride = layout.words() * ptr_size;
    let slice_field = layout.slice_word() * ptr_size;
 
-   let anchor = image
+   let mut starts = image
       .pointers_to(slice_start)
       .into_iter()
       .filter_map(|ptr_slot| ptr_slot.checked_sub(slice_field))
-      .find(|&desc| domain_entries(image, desc, layout).is_some())?;
-
-   let mut first = anchor;
-   while let Some(prev) = first.checked_sub(domain_stride)
-      && domain_entries(image, prev, layout).is_some()
-   {
-      first = prev;
-   }
+      .filter(|&desc| domain_entries(image, desc, layout).is_some())
+      .map(|mut first| {
+         while let Some(prev) = first.checked_sub(domain_stride)
+            && domain_entries(image, prev, layout).is_some()
+         {
+            first = prev;
+         }
+         first
+      })
+      .collect::<Vec<_>>();
+   starts.sort_unstable();
+   starts.dedup();
 
    let mut out = Vec::new();
-   let mut domains = 0usize;
-   let mut cur = first;
-   while let Some(slice_entries) = domain_entries(image, cur, layout) {
-      domains += 1;
-      merge_entries(&mut out, slice_entries);
-      cur += domain_stride;
+   for first in starts {
+      let mut table = Vec::new();
+      let mut domains = 0usize;
+      let mut cur = first;
+      while let Some(slice_entries) = domain_entries(image, cur, layout) {
+         domains += 1;
+         merge_entries(&mut table, slice_entries);
+         cur += domain_stride;
+      }
+      if domains >= 2 {
+         merge_entries(&mut out, table);
+      }
    }
-   (domains >= 2 && !out.is_empty()).then_some(out)
+   (!out.is_empty()).then_some(out)
 }
 
 /// Parses one `libdiscord` domain descriptor at `addr`, laid out as `layout`.
@@ -491,7 +522,12 @@ fn domain_entries(image: &Image<'_>, addr: usize, layout: Descriptor) -> Option<
    let slice_ptr = image.read_usize(slice)?;
    let slice_len = image.read_usize(slice + ptr_size)?;
 
-   if !(1..=MAX_NAME).contains(&name_len) || domain_id > 1024 || slice_len > 256 {
+   // The hooks swap handlers through these slots as aligned words.
+   if !(1..=MAX_NAME).contains(&name_len)
+      || domain_id > 1024
+      || slice_len > 256
+      || slice_ptr % ptr_size != 0
+   {
       return None;
    }
    let name = image.read(name_ptr, name_len)?;
