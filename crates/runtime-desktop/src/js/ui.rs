@@ -816,6 +816,100 @@ fn add_message_accessory<'js>(
    Ok(remove)
 }
 
+/// `phoenix.ui.addMentionColor`: colors for user mentions outside message
+/// rows, asked once per channel and user until `update()` or a change in
+/// registrations.
+#[cfg(x86_desktop)]
+fn add_mention_color<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+   // A promise job of an unloaded plugin can still get here.
+   if granted(ctx, plugin).is_none() {
+      return noop_handle(ctx);
+   }
+   let render = options.get::<_, Function<'js>>("render")?;
+   let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+   // Built before the render is kept, so a failure here leaves none behind.
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         let mut list = registry.mention_colors.borrow_mut();
+         list.retain(|entry| entry.id != id);
+         crate::mention_colors::set_askers(list.len());
+         crate::mention_colors::forget_asked();
+      }
+   })?;
+   remove.set(
+      "update",
+      Function::new(ctx.clone(), crate::mention_colors::forget_asked)?,
+   )?;
+   let count = {
+      let registry = ctx
+         .userdata::<Desktop<'js>>()
+         .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
+      let mut list = registry.mention_colors.borrow_mut();
+      list.push(DesktopAccessory {
+         id,
+         plugin: plugin.to_owned(),
+         priority: 0,
+         render,
+      });
+      list.len()
+   };
+   crate::mention_colors::set_askers(count);
+   crate::mention_colors::forget_asked();
+   Ok(remove)
+}
+
+/// Asks every `addMentionColor` render for `user`'s color in `channel`,
+/// keeping what each answers, now or once its promise settles, unless the
+/// colors started over since the ask in `generation`.
+#[cfg(x86_desktop)]
+pub fn ask_mention_color(engine: &Engine, generation: u64, channel: u64, user: u64) {
+   engine.with(|ctx| {
+      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+         return;
+      };
+      let snapshot = registry.mention_colors.borrow().clone();
+      drop(registry);
+      let color = |value: &Value<'_>| value.as_number().map(to_argb);
+      for asker in snapshot {
+         if !crate::mention_colors::current(generation) {
+            return;
+         }
+         // Each render gets its own object, so one changing it can't reach the
+         // next.
+         let Ok(arg) = Object::new(ctx.clone()) else {
+            return;
+         };
+         let _ = arg.set("userId", user.to_string());
+         let _ = arg.set("channelId", channel.to_string());
+         match asker.render.call::<_, Value<'_>>((arg,)).catch(&ctx) {
+            Ok(value) if value.is_promise() => {
+               let Some(promise) = value.as_object() else {
+                  continue;
+               };
+               let Ok(then) = promise.get::<_, Function<'_>>("then") else {
+                  continue;
+               };
+               if let Ok(on_resolve) = Function::new(ctx.clone(), move |resolved: Value<'_>| {
+                  crate::mention_colors::answered(generation, channel, user, color(&resolved));
+               }) {
+                  let _ = then.call::<_, Value<'_>>((This(promise.clone()), on_resolve));
+               }
+            },
+            Ok(value) => {
+               crate::mention_colors::answered(generation, channel, user, color(&value));
+            },
+            Err(err) => log::error!("[{}] addMentionColor render: {err}", asker.plugin),
+         }
+      }
+   });
+}
+
 /// The author of `message_id` in Phoenix's message store.
 pub fn cached_author(message_id: u64) -> Option<u64> {
    let json = cached_message_and_me(0, message_id).0?;
@@ -3701,6 +3795,26 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       "addMessageAccessory",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
          add_message_accessory(&ctx, &owner, &options)
+      })?,
+   )?;
+
+   #[cfg(x86_desktop)]
+   {
+      let owner = plugin.to_owned();
+      ui.set(
+         "addMentionColor",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+            add_mention_color(&ctx, &owner, &options)
+         })?,
+      )?;
+   }
+   // Where the message box can't be colored, a plugin's call still returns
+   // a handle.
+   #[cfg(not(x86_desktop))]
+   ui.set(
+      "addMentionColor",
+      Function::new(ctx.clone(), |ctx: Ctx<'js>, _: Object<'js>| {
+         noop_handle(&ctx)
       })?,
    )?;
 

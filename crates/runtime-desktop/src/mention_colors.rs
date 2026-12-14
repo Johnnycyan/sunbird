@@ -8,18 +8,38 @@
 //! run, so Discord draws its pill in that color, and still falls back to the
 //! theme colors when the user turned role colors off.
 //!
+//! The message box draws its mentions apart from message markup
+//! ([`mention_color::composer_mention`]). There, where no message accessory
+//! draws, `addMentionColor` renders color user mentions instead, asked once
+//! per channel and user on a worker thread and kept until a plugin changes. A
+//! colored user mention pill gets the colors Discord gives a colored role's
+//! pill, hovered too.
+//!
 //! Discord hovers every mention but a role's with a dot in a fixed blue, so
 //! the layout's hover for a run recolored here is swapped for the shade of its
 //! color that a role mention with a dot hovers in.
 
 use std::{
    cell::Cell,
-   sync::OnceLock,
+   collections::HashMap,
+   sync::{
+      LazyLock,
+      Mutex,
+      OnceLock,
+      PoisonError,
+      atomic::{
+         AtomicU64,
+         AtomicUsize,
+         Ordering,
+      },
+      mpsc,
+   },
 };
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::mention_color::{
    self,
+   ComposerMention,
    MentionHover,
    MentionStyle,
 };
@@ -33,10 +53,20 @@ type ApplyHoverFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
 type RoleColorFn = unsafe extern "C" fn(*mut u8, *const u8, u32, u32) -> *mut u8;
 /// `fn(out: &mut Hsla, color: &Hsla, true) -> out`.
 type ShadeFn = unsafe extern "C" fn(*mut u8, *const u8, bool) -> *mut u8;
+/// `fn(out: &mut Colors, cx) -> out`, a message box mention pill's colors.
+type PillColorsFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
+/// `fn(out: &mut Colors, role: &Option<Hsla>, hovered, cx) -> out`.
+type PillFn = unsafe extern "C" fn(*mut u8, *const u8, bool, *const u8) -> *mut u8;
+/// `fn(out: &mut Option<Hsla>, 1, 0xRRGGBB, cx) -> out`.
+type BoxRoleColorFn = unsafe extern "C" fn(*mut u8, u32, u32, *const u8) -> *mut u8;
 
 static STYLE_AT: OnceLock<StyleAtFn> = OnceLock::new();
 static FOUND: OnceLock<MentionStyle> = OnceLock::new();
 static APPLY_HOVER: OnceLock<(ApplyHoverFn, MentionHover)> = OnceLock::new();
+static COMPOSER: OnceLock<ComposerMention> = OnceLock::new();
+/// The message box's own pill color calls, theme then hovered.
+static PILL_COLORS: OnceLock<PillColorsFn> = OnceLock::new();
+static HOVERED_PILL_COLORS: OnceLock<PillColorsFn> = OnceLock::new();
 
 std::thread_local! {
    /// The style copy the layout on this thread last recolored, until the next
@@ -48,8 +78,132 @@ std::thread_local! {
 #[repr(C, align(16))]
 struct Hsla([u8; 16]);
 
+/// Discord's `Option<Hsla>`, a `u32` tag then the color, kept aligned as
+/// Discord keeps it.
+#[repr(C, align(16))]
+struct RoleOption([u8; 20]);
+
 /// Links one body is searched through, so a broken tree cannot stall a frame.
 const MAX_LINKS: usize = 4096;
+/// Channel and user pairs kept from `addMentionColor` before starting over.
+const MAX_ASKED: usize = 4096;
+/// Below every snowflake from 2015 on and above every user-space pointer, so
+/// a word that is no user's id is never asked about.
+const SNOWFLAKE_MIN: u64 = 1 << 52;
+
+/// Colors by channel and user.
+type Asked = HashMap<(u64, u64), Option<u32>>;
+
+/// `addMentionColor` registrations.
+static ASKERS: AtomicUsize = AtomicUsize::new(0);
+/// What `addMentionColor` renders gave each channel and user, `None` while
+/// asked or when none colors them.
+static ASKED: LazyLock<Mutex<Asked>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Bumped whenever [`ASKED`] starts over, under its lock, so an answer to an
+/// ask from before is dropped.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Asks waiting for the worker, past which a pair is left to ask when drawn
+/// again.
+const QUEUE_MOST: usize = 256;
+
+/// An ask for a user's color in a channel, in the generation it was made.
+type Ask = (u64, u64, u64);
+
+static WORKER: OnceLock<Option<mpsc::SyncSender<Ask>>> = OnceLock::new();
+
+/// Notes how many `addMentionColor` renders there are.
+pub fn set_askers(count: usize) {
+   ASKERS.store(count, Ordering::Release);
+}
+
+/// Forgets every color `addMentionColor` renders gave, so they are asked
+/// again, and redraws.
+pub fn forget_asked() {
+   start_over(&mut ASKED.lock().unwrap_or_else(PoisonError::into_inner));
+   crate::accessories::invalidate_discord_windows();
+}
+
+fn start_over(asked: &mut Asked) {
+   GENERATION.fetch_add(1, Ordering::AcqRel);
+   asked.clear();
+}
+
+/// Keeps the color an `addMentionColor` render gave `user` in `channel`, for
+/// an ask made in `generation`, and redraws when it colors them.
+pub fn answered(generation: u64, channel: u64, user: u64, color: Option<u32>) {
+   let Some(color) = color.filter(|color| color & 0x00FF_FFFF != 0) else {
+      return;
+   };
+   let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+   if GENERATION.load(Ordering::Acquire) != generation {
+      return;
+   }
+   let Some(kept) = asked.get_mut(&(channel, user)) else {
+      return;
+   };
+   *kept = Some(color);
+   drop(asked);
+   crate::accessories::invalidate_discord_windows();
+}
+
+/// Whether an ask made in `generation` still counts.
+pub fn current(generation: u64) -> bool {
+   GENERATION.load(Ordering::Acquire) == generation
+}
+
+/// The color `addMentionColor` renders gave `user` in the message box's
+/// channel, asking about it when not asked yet.
+fn asked_color(user: u64) -> Option<u32> {
+   if ASKERS.load(Ordering::Acquire) == 0 || !(SNOWFLAKE_MIN..1 << 63).contains(&user) {
+      return None;
+   }
+   let channel = crate::composer::input::drawn_channel()?;
+   let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(color) = asked.get(&(channel, user)) {
+      return *color;
+   }
+   if asked.len() >= MAX_ASKED {
+      start_over(&mut asked);
+   }
+   let generation = GENERATION.load(Ordering::Acquire);
+   asked.insert((channel, user), None);
+   // Without a worker or room in its queue the pair is asked again when drawn.
+   let queued = worker().is_some_and(|tx| tx.try_send((generation, channel, user)).is_ok());
+   if !queued {
+      asked.remove(&(channel, user));
+   }
+   None
+}
+
+/// Asks `addMentionColor` renders off the UI thread, which must not wait on
+/// the plugin engine. `None` when the thread could not start.
+fn worker() -> Option<&'static mpsc::SyncSender<Ask>> {
+   WORKER
+      .get_or_init(|| {
+         let (tx, rx) = mpsc::sync_channel::<Ask>(QUEUE_MOST);
+         let spawned = std::thread::Builder::new()
+            .name("sunbird-mention-colors".to_owned())
+            .spawn(move || {
+               while let Ok((generation, channel, user)) = rx.recv() {
+                  // Asked again when drawn, if the colors started over since.
+                  if !current(generation) {
+                     continue;
+                  }
+                  if let Some(engine) = phoenix_runtime::engine() {
+                     crate::js::ui::ask_mention_color(&engine, generation, channel, user);
+                  }
+               }
+            });
+         match spawned {
+            Ok(_) => Some(tx),
+            Err(err) => {
+               log::warn!("mention colors: no worker for message box colors: {err}");
+               None
+            },
+         }
+      })
+      .as_ref()
+}
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let found = match crate::located::get("mention_color::mention_style", || {
@@ -100,6 +254,125 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       found.site,
       hover.site
    );
+   install_composer(image, ix, &hover);
+}
+
+fn install_composer(
+   image: &Image<'static>,
+   ix: &crate::located::LazyIndex<'_>,
+   hover: &MentionHover,
+) {
+   let found = match crate::located::get("mention_color::composer_mention", || {
+      mention_color::composer_mention(ix, hover)
+   }) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("mention colors: {err}, message box mentions keep their colors");
+         return;
+      },
+   };
+   // Both or neither, so a colored pill never hovers in Discord's blue.
+   let calls = [
+      (found.default_site, pill_colors_detour as *const () as usize),
+      (
+         found.hovered_site,
+         hovered_pill_colors_detour as *const () as usize,
+      ),
+   ];
+   // The island hands each detour where the user id is as a third argument,
+   // which the two-argument color calls do not read.
+   let island = found
+      .user_in
+      .island(phoenix_hook::x86::Abi::of(image).arg(2));
+   // SAFETY: runs before Discord's threads; each detour takes its call's
+   // arguments and what the island adds.
+   let Some([colors, hovered]) =
+      (unsafe { crate::hook_calls(image, calls, &island, "message box mention colors") })
+   else {
+      return;
+   };
+   // SAFETY: both calls' own targets, which the locator matched as pill color
+   // functions.
+   let (colors, hovered) = unsafe {
+      (
+         std::mem::transmute::<usize, PillColorsFn>(colors),
+         std::mem::transmute::<usize, PillColorsFn>(hovered),
+      )
+   };
+   let _ = PILL_COLORS.set(colors);
+   let _ = HOVERED_PILL_COLORS.set(hovered);
+   // Last, since the detours recolor only once it is set.
+   let _ = COMPOSER.set(found);
+   log::info!(
+      "mention colors: hooked message box @ {:#x}",
+      found.default_site
+   );
+}
+
+unsafe extern "C" fn pill_colors_detour(out: *mut u8, cx: *const u8, user_in: usize) -> *mut u8 {
+   // SAFETY: forwards the call's own arguments and what its island added.
+   unsafe { box_pill(PILL_COLORS.wait(), out, cx, user_in, false) }
+}
+
+unsafe extern "C" fn hovered_pill_colors_detour(
+   out: *mut u8,
+   cx: *const u8,
+   user_in: usize,
+) -> *mut u8 {
+   // SAFETY: as above.
+   unsafe { box_pill(HOVERED_PILL_COLORS.wait(), out, cx, user_in, true) }
+}
+
+/// Builds a message box user mention pill's colors with `orig`, then, when an
+/// `addMentionColor` render colors the user, with the colors of a role
+/// mention pill in that color.
+///
+/// # Safety
+///
+/// `out` and `cx` are the call's own, and `user_in` what the island handed
+/// over at a call of the message box's user mention case: the case's frame or
+/// the user id, as the locator found.
+unsafe fn box_pill(
+   orig: &PillColorsFn,
+   out: *mut u8,
+   cx: *const u8,
+   user_in: usize,
+   hovered: bool,
+) -> *mut u8 {
+   // SAFETY: forwarded from the caller.
+   let ret = unsafe { orig(out, cx) };
+   let Some(found) = COMPOSER.get() else {
+      return ret;
+   };
+   let user = found.user_at.map_or(user_in as u64, |at| {
+      // SAFETY: the user case holds the mentioned user's id there in its
+      // frame.
+      unsafe {
+         std::ptr::with_exposed_provenance::<u8>(user_in)
+            .wrapping_offset(at)
+            .cast::<u64>()
+            .read_unaligned()
+      }
+   });
+   let Some(color) = asked_color(user) else {
+      return ret;
+   };
+   // SAFETY: the locator matched both functions at the message box's own
+   // calls with these arguments.
+   let (role_color, pill) = unsafe {
+      (
+         std::mem::transmute::<usize, BoxRoleColorFn>(found.role_color),
+         std::mem::transmute::<usize, PillFn>(found.pill),
+      )
+   };
+   let mut role = RoleOption([0; 20]);
+   // SAFETY: `role` has room for the option, `cx` is the message box's own.
+   unsafe { role_color(role.0.as_mut_ptr(), 1, color & 0x00FF_FFFF, cx) };
+   if role.0[..4] == 1u32.to_ne_bytes() {
+      // SAFETY: `out` is where the caller wants the pill's colors.
+      unsafe { pill(out, role.0.as_ptr(), hovered, cx) };
+   }
+   ret
 }
 
 unsafe extern "C" fn apply_hover_detour(

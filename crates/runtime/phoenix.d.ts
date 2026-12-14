@@ -1847,6 +1847,22 @@ declare namespace Phoenix {
       priority?: number;
       render(ctx: MessageContext): Rendered | Promise<Rendered>;
     }): Remover;
+    /// Colors for user mentions drawn outside message rows, such as in the message box, where no
+    /// message accessory's `mentionColors` reach: 32-bit ARGB (alpha ignored), or nothing to keep
+    /// Discord's colors. Black keeps them too, since Discord takes a role color of 0 for none.
+    /// Only Desktop Phoenix on x86-64 colors them; elsewhere this does nothing.
+    ///
+    /// It runs once per channel and user, off the UI thread, and the mention keeps Discord's
+    /// colors until it answers. Answers are kept until `update()`, until a plugin adds or removes
+    /// one of these, or until 4096 pairs were asked; then every pair is asked again as it is
+    /// drawn, and answers to the earlier asks are dropped.
+    addMentionColor(options: {
+      render(ctx: { userId: string; channelId: string }):
+        | number
+        | null
+        | undefined
+        | Promise<number | null | undefined>;
+    }): Remover;
     /// Text or icons after a user's name in the member list, on their DM in the DM list, and
     /// after the display name on their profile on phones. Absent on runtimes from before it. It runs once per user, and the result is kept until
     /// `update(userId)`.

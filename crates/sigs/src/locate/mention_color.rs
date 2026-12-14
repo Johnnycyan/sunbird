@@ -39,6 +39,7 @@
 //! ```
 
 use iced_x86::{
+   FlowControl,
    Instruction,
    InstructionInfoFactory,
    InstructionInfoOptions,
@@ -56,6 +57,7 @@ use crate::{
       Isa,
       Reg,
    },
+   locate::Frame,
 };
 
 /// The id of a mention's pill, which only the markup tree's layout loads.
@@ -78,6 +80,19 @@ const HOVER_REACH: usize = 32;
 /// Instructions from the hover's call to `role_color` to the call applying the
 /// hover (61 on Windows 2.0.100825).
 const SITE_REACH: usize = 128;
+/// Larger than the pill colors function, 0x4f bytes on Windows 2.0.100825.
+const PILL_MOST: usize = 0x100;
+/// Larger than the message box's `role_color` wrapper, 0x3f bytes on Windows
+/// 2.0.100825.
+const ROLE_COLOR_WRAP_MOST: usize = 0x80;
+/// Instructions from the pill's theme colors call to its hovered one (4 on
+/// Windows 2.0.100825).
+const PAIR_REACH: usize = 12;
+/// Instructions from the node kind's load to the jump table's address (8 on
+/// Windows 2.0.100825).
+const TABLE_REACH: usize = 12;
+/// Instructions a walk of the user case visits at most.
+const FLOW_MOST: usize = 16_384;
 /// The blue Discord hovers mentions in, `0xRRGGBBAA`.
 const DISCORD_BLUE: u32 = 0x5865_F2FF;
 
@@ -161,6 +176,577 @@ pub fn mention_hover(ix: &Index<'_>, style: &MentionStyle) -> Found<MentionHover
       .filter_map(|(at, _)| hover_at(ix, &code, at, style, &frames, role_color))
       .collect::<Vec<_>>();
    crate::only(found, "markup mention hover")
+}
+
+/// The message box's user mention pill, which `runtime-desktop` colors the way
+/// Discord colors a role mention's pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ComposerMention {
+   /// The calls building a user mention pill's theme colors, then its hovered
+   /// ones, each `colors(out: &mut Colors, cx) -> out`.
+   pub default_site: usize,
+   pub hovered_site: usize,
+   /// `pill(out: &mut Colors, role: &Option<Hsla>, hovered, cx) -> out`, a role
+   /// mention pill's colors, or the theme's when `role` is `None`.
+   pub pill:         usize,
+   /// `role_color(out: &mut Option<Hsla>, 1, 0xRRGGBB, cx) -> out`, as the
+   /// message box calls it.
+   pub role_color:   usize,
+   /// What the island in front of both calls hands their detours: the frame
+   /// of the switch's user case, or the register an outlined user case keeps
+   /// the mentioned user's id in.
+   pub user_in:      Frame,
+   /// The id's offset, a `u64`, from the frame `user_in` hands over, `None`
+   /// when `user_in` holds the id itself.
+   pub user_at:      Option<isize>,
+}
+
+/// Locates the message box's user mention pill colors.
+///
+/// The message box draws each mention node in one function, switching on the
+/// node's kind, a byte, through a jump table whose first case is a user
+/// mention, its id the node's next word:
+///
+/// ```text
+/// movzx eax, byte [rbp+node]; add eax, -first; cmp eax, cases; ja ..
+/// lea rcx, [rip+table]; movsxd rax, [rcx+rax*4]; add rax, rcx; jmp rax
+/// user: mov rbx, [rbp+node+8]; ..
+/// ```
+///
+/// The user case builds the pill's colors with two calls in a row, the theme
+/// colors and the hovered ones. 2.0.101321 outlines the user case into a
+/// function taking the id as its second argument, which it keeps in a
+/// callee-saved register:
+///
+/// ```text
+/// user: mov rdi, [rbp+node+8]; ..; mov rdx, rdi; call case
+/// case: ..; mov r14, rdx; ..; call default; ..; call hovered
+/// ```
+///
+/// `pill` also calls both when the role option is `None`, right after it
+/// shades a role's color:
+///
+/// ```text
+/// pill: cmp dword [rdx], 1; jne theme; ..; call shade; ..
+/// theme: test r8b, r8b; je plain; call hovered; jmp ..; plain: call default
+/// ```
+pub fn composer_mention(ix: &Index<'_>, hover: &MentionHover) -> Found<ComposerMention> {
+   if ix.isa == Isa::Aarch64 {
+      return Err("arm64 not supported yet".to_owned());
+   }
+   let found = ix
+      .call_sites(hover.shade)
+      .into_iter()
+      .filter_map(|site| ix.function(site))
+      .filter(|func| func.size() <= PILL_MOST)
+      .filter_map(|func| pill_at(ix, &func, hover.shade))
+      .collect::<Vec<_>>();
+   let (pill, hovered, default) = crate::only(found, "mention pill colors")?;
+   // Every pair in every caller, so a second one makes this ambiguous rather
+   // than hiding both.
+   let found = ix
+      .call_sites(default)
+      .into_iter()
+      .filter_map(|site| ix.function(site))
+      .map(|func| func.start)
+      .filter(|&start| start != pill)
+      .collect::<std::collections::BTreeSet<_>>()
+      .into_iter()
+      .map(|start| user_pills_in(ix, start, default, hovered))
+      .collect::<Option<Vec<_>>>()
+      .ok_or("a message box mention renderer is too large to follow")?
+      .concat();
+   let (default_site, hovered_site, user_reg, user_at, renderer) =
+      crate::only(found, "message box user mention pill")?;
+   let user_in = if user_reg == Register::RSP {
+      Frame::Stack
+   } else {
+      Frame::Reg(user_reg)
+   };
+   let renderer = ix.func(renderer)?;
+   let found = renderer
+      .calls()
+      .into_iter()
+      .filter_map(|callee| ix.function(callee))
+      .filter(|func| func.size() <= ROLE_COLOR_WRAP_MOST)
+      .filter(|func| {
+         func
+            .x86_code()
+            .is_some_and(|code| wraps_role_color(ix.isa, &code, hover.role_color))
+      })
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   let role_color = crate::only(found, "message box role color")?;
+   Ok(ComposerMention {
+      default_site,
+      hovered_site,
+      pill,
+      role_color,
+      user_in,
+      user_at,
+   })
+}
+
+/// `rsp`'s register number, which pushes and frame setup change.
+const STACK_POINTER: Reg = 4;
+
+/// Where a register's value came from in a small straight-line function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+   /// The function's `n`th argument.
+   Arg(usize),
+   /// The address of the stack slot at this offset from the entry's `rsp`
+   /// after the prologue.
+   Slot(i64),
+   Unknown,
+}
+
+/// Whether `code` is `wrap(out, 1, 0xRRGGBB, cx) -> out`: it converts `cx`
+/// into a stack slot with one call, then calls `role_color(out, &slot, a1,
+/// a2)` with its own first three arguments, and returns `out`.
+fn wraps_role_color(isa: Isa, code: &[Instruction], role_color: usize) -> bool {
+   let mut held = [Held::Unknown; 16];
+   for n in 0..4 {
+      if let Some(reg) = isa.arg(n) {
+         held[usize::from(reg)] = Held::Arg(n);
+      }
+   }
+   let mut converted = None;
+   let mut wrapped = false;
+   let mut slotted = false;
+   for insn in code {
+      if insn.mnemonic() == Mnemonic::Ret {
+         return wrapped && held[0] == Held::Arg(0);
+      }
+      // Straight-line code only: a branch or an indirect call could reach the
+      // calls with other values.
+      if insn.flow_control() != FlowControl::Next && call_target(insn).is_none() {
+         return false;
+      }
+      if let Some(target) = call_target(insn) {
+         let args = |n: usize| {
+            isa.arg(n)
+               .map_or(Held::Unknown, |reg| held[usize::from(reg)])
+         };
+         if target == role_color {
+            let Some(slot) = converted else {
+               return false;
+            };
+            if wrapped
+               || args(0) != Held::Arg(0)
+               || args(1) != Held::Slot(slot)
+               || args(2) != Held::Arg(1)
+               || args(3) != Held::Arg(2)
+            {
+               return false;
+            }
+            wrapped = true;
+         } else if converted.is_none()
+            && let Held::Slot(slot) = args(0)
+            && args(1) == Held::Arg(3)
+         {
+            converted = Some(slot);
+         } else {
+            return false;
+         }
+         for reg in 0..16u8 {
+            if clobbers(isa, insn, reg) {
+               held[usize::from(reg)] = Held::Unknown;
+            }
+         }
+         continue;
+      }
+      let value = match insn.mnemonic() {
+         Mnemonic::Mov if insn.op1_kind() == OpKind::Register => {
+            gpr(insn.op1_register()).map_or(Held::Unknown, |src| held[usize::from(src)])
+         },
+         Mnemonic::Lea
+            if insn.memory_base() == Register::RSP && insn.memory_index() == Register::None =>
+         {
+            slotted = true;
+            Held::Slot(insn.memory_displacement64().cast_signed())
+         },
+         _ => Held::Unknown,
+      };
+      // Slots are offsets from `rsp`, so moving it after one is taken would
+      // let two different slots compare equal. The epilogue moves it after.
+      if slotted && !wrapped && clobbers(isa, insn, STACK_POINTER) {
+         return false;
+      }
+      for reg in (0..16u8).filter(|&reg| reg != STACK_POINTER) {
+         if clobbers(isa, insn, reg) {
+            held[usize::from(reg)] = Held::Unknown;
+         }
+      }
+      if insn.op_count() > 0
+         && insn.op0_kind() == OpKind::Register
+         && let Some(dest) = gpr(insn.op0_register())
+         && dest != STACK_POINTER
+      {
+         held[usize::from(dest)] = value;
+      }
+   }
+   false
+}
+
+/// `func`'s start and the hovered and theme colors it falls back on, when it
+/// is the pill colors function: a role option test, `shade`, then a branch
+/// on its third argument (a `bool`) between two calls.
+fn pill_at(ix: &Index<'_>, func: &Func<'_>, shade: usize) -> Option<(usize, usize, usize)> {
+   let code = func.x86_code()?;
+   let role_arg = ix.isa.arg(1)?;
+   let hovered_arg = ix.isa.arg(2)?;
+   let tests_role = code.iter().take(ARGS_REACH).any(|insn| {
+      insn.mnemonic() == Mnemonic::Cmp
+         && insn.op0_kind() == OpKind::Memory
+         && insn.memory_size().size() == 4
+         && field(insn) == Some((role_arg, 0))
+         && immediate(insn, 1) == Some(1)
+   });
+   let shaded = code
+      .iter()
+      .position(|insn| call_target(insn) == Some(shade))?;
+   let test = code[shaded..].iter().position(|insn| {
+      insn.mnemonic() == Mnemonic::Test
+         && insn.op0_kind() == OpKind::Register
+         && insn.op0_register().is_gpr8()
+         && gpr(insn.op0_register()) == Some(hovered_arg)
+   })? + shaded;
+   let branch = code.get(test + 1)?;
+   if !tests_role || branch.mnemonic() != Mnemonic::Je {
+      return None;
+   }
+   let hovered = code[test + 2..].iter().find_map(call_target)?;
+   let plain = usize::try_from(branch.near_branch_target()).ok()?;
+   let default = code
+      .iter()
+      .skip_while(|insn| usize::try_from(insn.ip()).ok() != Some(plain))
+      .find_map(call_target)?;
+   let blue = ix
+      .function(hovered)
+      .and_then(|func| func.x86_code())
+      .is_some_and(|code| {
+         code
+            .iter()
+            .any(|insn| immediate(insn, 1) == Some(u64::from(DISCORD_BLUE)))
+      });
+   (blue && hovered != default).then_some((func.start, hovered, default))
+}
+
+/// A user mention pill: its theme and hovered color calls, the register
+/// holding the user id or its frame, the id's offset in that frame, and the
+/// start of the switch with the user case.
+type UserPill = (usize, usize, Register, Option<isize>, usize);
+
+/// Every [`UserPill`] the function at `start` holds: in a user case of its own
+/// switch, or in the whole function when it is an outlined user case. `None`
+/// when a user case is too large to follow.
+fn user_pills_in(
+   ix: &Index<'_>,
+   start: usize,
+   default: usize,
+   hovered: usize,
+) -> Option<Vec<UserPill>> {
+   let Some(func) = ix.function(start) else {
+      return Some(Vec::new());
+   };
+   let Some(code) = func.x86_code() else {
+      return Some(Vec::new());
+   };
+   let mut found = Vec::new();
+   for (frame, user, case) in user_cases(ix, &func, &code) {
+      // The island hands the detours the frame register itself.
+      if !matches!(frame, Register::RBP | Register::RSP) {
+         continue;
+      }
+      let Ok(user) = isize::try_from(user) else {
+         continue;
+      };
+      for (at, next) in pill_pairs(&code, &reachable(&code, case)?, default, hovered) {
+         if let (Ok(site), Ok(hovered_site)) = (
+            usize::try_from(code[at].ip()),
+            usize::try_from(code[next].ip()),
+         ) {
+            found.push((site, hovered_site, frame, Some(user), func.start));
+         }
+      }
+   }
+   let Some(user_arg) = ix.isa.arg(1) else {
+      return Some(found);
+   };
+   if let Some(kept) = kept_arg(ix.isa, &code, user_arg) {
+      let pairs = pill_pairs(&code, &reachable(&code, 0)?, default, hovered);
+      for switch in passing_user(ix, func.start, user_arg) {
+         for &(at, next) in &pairs {
+            if let (Ok(site), Ok(hovered_site)) = (
+               usize::try_from(code[at].ip()),
+               usize::try_from(code[next].ip()),
+            ) {
+               found.push((site, hovered_site, kept, None, switch));
+            }
+         }
+      }
+   }
+   Some(found)
+}
+
+/// The indices in `code` of each call to `default` among `reach` with a call to
+/// `hovered` right after it and nothing between them that branches or is
+/// branched to.
+fn pill_pairs(
+   code: &[Instruction],
+   reach: &[usize],
+   default: usize,
+   hovered: usize,
+) -> Vec<(usize, usize)> {
+   let targets = code
+      .iter()
+      .filter(|insn| insn.is_jcc_short_or_near() || insn.is_jmp_short_or_near())
+      .map(Instruction::near_branch_target)
+      .collect::<std::collections::HashSet<_>>();
+   reach
+      .iter()
+      .filter(|&&at| call_target(&code[at]) == Some(default))
+      .filter_map(|&at| {
+         let next = code[at + 1..]
+            .iter()
+            .take(PAIR_REACH)
+            .position(|insn| insn.flow_control() != FlowControl::Next)?
+            + at
+            + 1;
+         (call_target(&code[next]) == Some(hovered)
+            && !code[at + 1..=next]
+               .iter()
+               .any(|insn| targets.contains(&insn.ip())))
+         .then_some((at, next))
+      })
+      .collect()
+}
+
+/// The callee-saved register `code` copies `arg` into before anything writes
+/// `arg`, when nothing writes that register again but the pops restoring it.
+fn kept_arg(isa: Isa, code: &[Instruction], arg: Reg) -> Option<Register> {
+   let (copy, insn) = code
+      .iter()
+      .enumerate()
+      .take_while(|(_, insn)| insn.flow_control() == FlowControl::Next && !clobbers(isa, insn, arg))
+      .find(|(_, insn)| {
+         insn.mnemonic() == Mnemonic::Mov
+            && insn.op0_kind() == OpKind::Register
+            && insn.op0_register().is_gpr64()
+            && insn.op1_kind() == OpKind::Register
+            && gpr(insn.op1_register()) == Some(arg)
+      })?;
+   let kept = gpr(insn.op0_register())?;
+   if isa.caller_saved() & 1 << kept != 0 || kept == STACK_POINTER {
+      return None;
+   }
+   let rewritten = code.iter().enumerate().any(|(at, insn)| {
+      at != copy && insn.mnemonic() != Mnemonic::Pop && clobbers(isa, insn, kept)
+   });
+   (!rewritten).then(|| insn.op0_register())
+}
+
+/// The starts of the functions calling `outlined` from a switch's user case
+/// with the user's id as `arg`: the case runs straight to the call, through
+/// other calls but no branch, and the id reaches `arg` from its slot directly
+/// or through one register.
+fn passing_user(ix: &Index<'_>, outlined: usize, arg: Reg) -> Vec<usize> {
+   let isa = ix.isa;
+   ix.call_sites(outlined)
+      .into_iter()
+      .filter_map(|site| ix.function(site))
+      .map(|func| func.start)
+      .collect::<std::collections::BTreeSet<_>>()
+      .into_iter()
+      .filter(|&start| {
+         let Some(func) = ix.function(start) else {
+            return false;
+         };
+         let Some(code) = func.x86_code() else {
+            return false;
+         };
+         user_cases(ix, &func, &code)
+            .into_iter()
+            .any(|(frame, user, case)| {
+               let straight = code[case..]
+                  .iter()
+                  .take_while(|insn| {
+                     matches!(insn.flow_control(), FlowControl::Next | FlowControl::Call)
+                  })
+                  .count();
+               let run = &code[case..case + straight];
+               run.iter().enumerate().any(|(at, insn)| {
+                  let before = &run[..at];
+                  call_target(insn) == Some(outlined)
+                     && (frame_load(isa, before, arg) == Some((frame, user))
+                        || moved_into(isa, before, arg)
+                           .is_some_and(|via| frame_load(isa, before, via) == Some((frame, user))))
+               })
+            })
+      })
+      .collect()
+}
+
+/// The frame register, the user id's offset in the frame and the index of the
+/// user case's first instruction, for every switch in `func` on a node kind
+/// byte whose first case loads the word after the kind.
+fn user_cases(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   code: &[Instruction],
+) -> Vec<(Register, i64, usize)> {
+   (0..code.len())
+      .filter_map(|at| {
+         let (frame, node, cases) = byte_switch(ix, func, code, at)?;
+         let case = *cases.first()?;
+         let user = node + 8;
+         let loads_user = code[case..].iter().take(ARGS_REACH).any(|insn| {
+            insn.mnemonic() == Mnemonic::Mov
+               && insn.op0_kind() == OpKind::Register
+               && insn.op0_register().is_gpr64()
+               && frame_field(insn) == Some((frame, user))
+         });
+         loads_user.then_some((frame, user, case))
+      })
+      .collect()
+}
+
+/// Cases a node kind switch has at most.
+const CASES_MOST: u64 = 256;
+
+/// The switch starting at `code[at]` on the byte at `[frame + node]`, as the
+/// frame, `node` and the index in `code` of each case, in order:
+///
+/// ```text
+/// movzx i, byte [frame+node]; add i, -first; cmp i, last; ja ..
+/// lea t, [rip+table]; movsxd c, dword [t+i*4]; add c, t; jmp c
+/// ```
+///
+/// Moves that write none of the switch's registers may sit between them.
+fn byte_switch(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   code: &[Instruction],
+   at: usize,
+) -> Option<(Register, i64, Vec<usize>)> {
+   let isa = ix.isa;
+   let load = &code[at];
+   if load.mnemonic() != Mnemonic::Movzx
+      || load.op0_kind() != OpKind::Register
+      || load.op1_kind() != OpKind::Memory
+      || load.memory_size().size() != 1
+   {
+      return None;
+   }
+   let (frame, node) = frame_field(load)?;
+   let index = gpr(load.op0_register())?;
+   let rest = code.get(at + 1..at + 1 + TABLE_REACH)?;
+   let mut steps = rest.iter();
+   // The next instruction past the ones that write none of `keep` and never
+   // branch.
+   let mut next = |keep: &[Reg]| {
+      steps.find(|insn| {
+         insn.flow_control() != FlowControl::Next
+            || keep.iter().any(|&reg| clobbers(isa, insn, reg))
+            || matches!(insn.mnemonic(), Mnemonic::Cmp | Mnemonic::Lea)
+      })
+   };
+   let reg_is = |insn: &Instruction, op: u32, reg: Reg| {
+      op < insn.op_count()
+         && insn.op_kind(op) == OpKind::Register
+         && gpr(insn.op_register(op)) == Some(reg)
+   };
+   let rebase = next(&[index])?;
+   if !(matches!(rebase.mnemonic(), Mnemonic::Add | Mnemonic::Sub)
+      && reg_is(rebase, 0, index)
+      && immediate(rebase, 1).is_some())
+   {
+      return None;
+   }
+   let bound = next(&[index])?;
+   let last = immediate(bound, 1)? & 0xFFFF_FFFF;
+   if bound.mnemonic() != Mnemonic::Cmp || !reg_is(bound, 0, index) || last >= CASES_MOST {
+      return None;
+   }
+   if next(&[index])?.mnemonic() != Mnemonic::Ja {
+      return None;
+   }
+   let lea = next(&[index])?;
+   let table_reg = gpr(lea.op0_register())?;
+   if lea.mnemonic() != Mnemonic::Lea || lea.memory_base() != Register::RIP {
+      return None;
+   }
+   let table = usize::try_from(lea.ip_rel_memory_address()).ok()?;
+   let read = next(&[index, table_reg])?;
+   let case_reg = gpr(read.op0_register())?;
+   if read.mnemonic() != Mnemonic::Movsxd
+      || read.memory_size().size() != 4
+      || gpr(read.memory_base()) != Some(table_reg)
+      || gpr(read.memory_index()) != Some(index)
+      || read.memory_index_scale() != 4
+      || read.memory_displacement64() != 0
+   {
+      return None;
+   }
+   let add = next(&[table_reg, case_reg])?;
+   if add.mnemonic() != Mnemonic::Add || !reg_is(add, 0, case_reg) || !reg_is(add, 1, table_reg) {
+      return None;
+   }
+   let jump = next(&[case_reg])?;
+   if jump.mnemonic() != Mnemonic::Jmp || !reg_is(jump, 0, case_reg) {
+      return None;
+   }
+   (0..=last)
+      .map(|case| {
+         let entry = table.checked_add(usize::try_from(case * 4).ok()?)?;
+         let offset = i32::from_le_bytes(ix.image.read(entry, 4)?.try_into().ok()?);
+         let target = table.checked_add_signed(isize::try_from(offset).ok()?)?;
+         if !(func.start..func.end).contains(&target) {
+            return None;
+         }
+         code
+            .binary_search_by_key(&u64::try_from(target).ok()?, Instruction::ip)
+            .ok()
+      })
+      .collect::<Option<Vec<_>>>()
+      .map(|cases| (frame, node, cases))
+}
+
+/// The indices of the instructions in `code` that control can reach from
+/// `start` through its direct jumps, `None` past [`FLOW_MOST`] of them.
+fn reachable(code: &[Instruction], start: usize) -> Option<Vec<usize>> {
+   let mut seen = vec![false; code.len()];
+   let mut todo = vec![start];
+   let mut found = Vec::new();
+   while let Some(mut at) = todo.pop() {
+      while at < code.len() && !seen[at] {
+         if found.len() >= FLOW_MOST {
+            return None;
+         }
+         seen[at] = true;
+         found.push(at);
+         let insn = &code[at];
+         if insn.is_jcc_short_or_near() || insn.is_jmp_short_or_near() {
+            if let Ok(next) = code.binary_search_by_key(&insn.near_branch_target(), Instruction::ip)
+            {
+               todo.push(next);
+            }
+            if insn.is_jmp_short_or_near() {
+               break;
+            }
+         }
+         if matches!(
+            insn.mnemonic(),
+            Mnemonic::Ret | Mnemonic::Jmp | Mnemonic::Ud2
+         ) {
+            break;
+         }
+         at += 1;
+      }
+   }
+   found.sort_unstable();
+   Some(found)
 }
 
 /// Operand `op`'s value when it is an immediate, which `Instruction::immediate`
